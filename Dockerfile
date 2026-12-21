@@ -1,38 +1,51 @@
-FROM python:3.11-slim-bookworm as base
 
-RUN apt-get update &&  \
-    apt-get install --no-install-recommends -y \
-    # Install CairoSVG dependencies.
-    libcairo2 && \
-    # Cleanup APT.
+FROM python:3.11-slim-bookworm AS base
+
+RUN apt-get update && \
+    apt-get install --no-install-recommends -y libcairo2 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
-    # Create a non-root user.
     useradd --shell /usr/sbin/nologin --create-home -d /opt/modmail modmail
 
-FROM base as builder
+# -------------------------
+# Modmail dependencies
+# -------------------------
+FROM base AS modmail-builder
 
 COPY requirements.txt .
 
 RUN pip install --root-user-action=ignore --no-cache-dir --upgrade pip wheel && \
     python -m venv /opt/modmail/.venv && \
-    . /opt/modmail/.venv/bin/activate && \
-    pip install --no-cache-dir --upgrade -r requirements.txt
+    /opt/modmail/.venv/bin/pip install --no-cache-dir --upgrade -r requirements.txt
 
+# -------------------------
+# Logviewer dependencies
+# -------------------------
+FROM python:3.11-slim-bookworm AS logviewer-builder
+
+RUN apt-get update && \
+    apt-get install --no-install-recommends -y git && \
+    git clone --depth 1 https://github.com/modmail-dev/logviewer.git /opt/logviewer && \
+    python -m venv /opt/logviewer/.venv && \
+    /opt/logviewer/.venv/bin/pip install --no-cache-dir -r /opt/logviewer/requirements.txt
+
+# -------------------------
+# Final image
+# -------------------------
 FROM base
 
-# Copy the entire venv.
-COPY --from=builder --chown=modmail:modmail /opt/modmail/.venv /opt/modmail/.venv
+COPY --from=modmail-builder --chown=modmail:modmail /opt/modmail/.venv /opt/modmail/.venv
 
-# Copy repository files.
+COPY --from=logviewer-builder --chown=modmail:modmail /opt/logviewer /opt/logviewer
+
 WORKDIR /opt/modmail
 USER modmail:modmail
+
 COPY --chown=modmail:modmail . .
 
-# This sets some Python runtime variables and disables the internal auto-update.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH=/opt/modmail/.venv/bin:$PATH \
     USING_DOCKER=yes
 
-CMD ["python", "bot.py"]
+CMD ["bash", "/opt/modmail/start.sh"]
