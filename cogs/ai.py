@@ -47,12 +47,35 @@ Quote each field. Optional guidance uses Gemini to check the match. Separate act
 }
 
 RESOLVED_CATEGORY_ID = 1586742474444120174
+RESOLUTION_TEAM_ID = 1551189817319104568
+
+# Match a whole confirmation, never a fragment of a question or objection.
+CLOSE_CONFIRMATION = re.compile(
+    r"(?:(?:yes|yep|yeah|ok|okay|please|thanks|thank you) )*"
+    r"(?:"
+    r"(?:all |you are |you re |it s |we re )?(?:clear|good|fine|okay|ok|safe) to close"
+    r"|(?:you (?:can|may) |go ahead and |feel free to )?close(?: (?:it|this|the ticket|this ticket|the thread))?(?: now)?"
+    r"|(?:all |that s |it s |everything is |my issue is )?(?:sorted|resolved|fixed)"
+    r"|(?:that s all|that is all|nothing else|no further assistance needed)"
+    r")"
+    r"(?: (?:please|thanks|thank you|thanks for your help|thank you for your help))*"
+)
+
+
+def confirms_resolution(message):
+    if message.attachments or message.stickers or "?" in message.content:
+        return False
+    words = re.sub(r"[\s,.!;’'-]+", " ", message.content.casefold()).strip()
+    return CLOSE_CONFIRMATION.fullmatch(words) is not None
+
+
 RESOLUTION_NOTICE = """## <:virgin:1554454437739626496> Is that all?
 <:bow1:1554456322966032494><:bow2:1554456131542327367><:bow3:1554456355061108847><:bow4:1554456093885734922>
 <:pinkarrow:1554456044976214036> Our team has now marked your ticket as resolved. We hope we’ve answered all your questions and provided the assistance you needed.
 
 > If there’s anything we’ve missed or you’d like us to explain further, please reply here before the ticket closes. We’ll be happy to take another look.
 > If we don’t hear back from you, this ticket will close automatically in 6 hours. You’re welcome to open a new ticket at any time if you need further assistance.
+> To close this ticket now, reply with **clear to close**. If you still need help, reply here and we’ll alert our team.
 > Thank you for contacting Virgin Australia. We hope to welcome you on board soon!"""
 
 
@@ -359,6 +382,24 @@ class GeminiAI(commands.Cog):
         if message.author.bot or getattr(thread, "_pending_menu", False):
             return
         self.latest[cid] = message.id
+        if thread.channel.category_id == RESOLVED_CATEGORY_ID and message.author.id == thread.id:
+            self.active.pop(cid, None)
+            async with self.locks[cid]:
+                if (self.latest.get(cid) != message.id or not thread.channel
+                        or thread.channel.category_id != RESOLVED_CATEGORY_ID
+                        or cid in thread.manager.closing):
+                    return
+                if confirms_resolution(message):
+                    await thread.close(closer=message.author)
+                else:
+                    # The incoming relay cancels the scheduled close before this event.
+                    await thread.channel.send(
+                        f"<@&{RESOLUTION_TEAM_ID}> The recipient replied to a resolved ticket. Please review it.",
+                        allowed_mentions=discord.AllowedMentions(
+                            everyone=False, users=False, roles=[discord.Object(id=RESOLUTION_TEAM_ID)]
+                        ),
+                    )
+            return
         await self.handle(thread, message)
 
     async def handle(self, thread, message, initial=False):
