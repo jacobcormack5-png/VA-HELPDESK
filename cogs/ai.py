@@ -22,7 +22,7 @@ quiet = discord.AllowedMentions.none()
 
 GUIDE = {
     "Generate and send": """?aireply [CONTEXT] — Reply using optional staff guidance.
-?aiall — Answer remaining questions and warn about closure.
+?aiall — Send the anonymous resolution notice, move and rename the ticket, then close in 6 hours.
 ?aiclose / ?aibye — Send a farewell and close after delivery.
 ?airude — Warn about abuse and close after delivery.
 ?annoyautoreply — Send a lightly sarcastic reply.
@@ -34,7 +34,7 @@ GUIDE = {
 ?aisort1 — Review this ticket.
 ?aifeed MESSAGE — Save trusted context for this ticket without replying.
 ?aireply raw [CONTEXT] — Prepare a copyable draft.
-?aiall raw — Draft the answer and closure warning.""",
+?aiall raw — Preview the resolution notice without changing the ticket.""",
     "Automatic replies · Administrator": """?autoreply — List rules.
 ?autoreply KEYWORD [raw] — Inspect a rule or copy its edit command.
 ?autoreply create "NAME: login" "MUST MENTION TO CHECK: login|sign in" "reply Please try again"
@@ -45,9 +45,18 @@ Quote each field. Optional guidance uses Gemini to check the match. Separate act
 ?abuseword add PHRASE / ?abuseword remove PHRASE / ?abuseword list — Manage persistent matches (administrator). Matches alert staff and pause AI.""",
 }
 
+RESOLVED_CATEGORY_ID = 1586742474444120174
+RESOLUTION_NOTICE = """## <:virgin:1554454437739626496> Is that all?
+<:bow1:1554456322966032494><:bow2:1554456131542327367><:bow3:1554456355061108847><:bow4:1554456093885734922>
+<:pinkarrow:1554456044976214036> Our team has now marked your ticket as resolved. We hope we’ve answered all your questions and provided the assistance you needed.
+
+> If there’s anything we’ve missed or you’d like us to explain further, please reply here before the ticket closes. We’ll be happy to take another look.
+> If we don’t hear back from you, this ticket will close automatically in 6 hours. You’re welcome to open a new ticket at any time if you need further assistance.
+> Thank you for contacting Virgin Australia. We hope to welcome you on board soon!"""
+
+
 TASKS = {
     "aireply": "Write a helpful reply for the recipient.",
-    "aiall": "Answer outstanding questions, then warn that the ticket may close without further replies.",
     "aiclose": "Write a brief courteous farewell saying the ticket is closing now.",
     "airude": "Firmly explain that abusive language is unacceptable and this ticket is closing.",
     "annoyautoreply": "Write a helpful, lightly sarcastic reply about the situation. Never insult anyone.",
@@ -209,6 +218,40 @@ class GeminiAI(commands.Cog):
             return await ctx.send("Maximum question length is 8,000 characters.")
         await show(ctx.channel, await self.generate("Answer the staff question.", prompt))
 
+    async def resolve_ticket(self, ctx):
+        """Use the standard anonymous relay and the persistent, cancellable close timer."""
+        for command in ("move", "close"):
+            if not await checks.check_permissions(ctx, command):
+                raise commands.BadArgument(f"You need permission to use {command} to resolve this ticket.")
+        channel = ctx.channel
+        category = ctx.guild.get_channel(RESOLVED_CATEGORY_ID)
+        if not isinstance(category, discord.CategoryChannel):
+            raise commands.BadArgument("The resolved ticket category is missing or inaccessible.")
+        if not channel.permissions_for(ctx.guild.me).manage_channels:
+            raise commands.BadArgument("I need Manage Channels to move and rename this ticket.")
+
+        self.active.pop(channel.id, None)
+        latest = self.latest.get(channel.id)
+        await self.deliver(ctx.thread, ctx.message, RESOLUTION_NOTICE, anonymous=True)
+        try:
+            await channel.edit(category=category, sync_permissions=True, name="Resolved",
+                               reason=f"Ticket resolved by {ctx.author}")
+        except discord.HTTPException:
+            await ctx.send("Notice delivered. Move or rename failed. Check the channel and schedule closure manually.")
+            return
+        if self.latest.get(channel.id) != latest:
+            return await ctx.send("A new reply arrived during resolution. Please review it before closing.")
+        try:
+            await ctx.thread.cancel_closure(all=True)
+            await ctx.thread.close(closer=ctx.author, after=6 * 60 * 60)
+        except Exception as exc:
+            logger.warning("Resolution timer failed (%s)", type(exc).__name__)
+            return await ctx.send("Notice delivered and ticket moved. Check the close timer before retrying.")
+        if self.latest.get(channel.id) != latest:
+            await ctx.thread.cancel_closure()
+            return await ctx.send("A new reply arrived. Scheduled closure cancelled.")
+        await ctx.send("Resolved · Scheduled to close in 6 hours unless someone replies.")
+
     @commands.command(aliases=["aiall", "aiclose", "aibye", "airude", "annoyautoreply",
                                "aisummarise", "aisummarize", "aisort1"])
     @staff
@@ -217,13 +260,17 @@ class GeminiAI(commands.Cog):
         """Generate a ticket response. See aiguide for the available modes."""
         mode = {"aibye": "aiclose", "aisummarize": "aisummarise", "aisort1": "aisort"}.get(
             ctx.invoked_with.lower(), ctx.invoked_with.lower())
-        if mode not in TASKS:
+        if mode != "aiall" and mode not in TASKS:
             mode = "aireply"
         first, _, rest = context.partition(" ")
         raw = first.lower() == "raw"
         if context and (mode != "aireply" and not (mode == "aiall" and raw and not rest)):
             return await ctx.send("Check the syntax in the AI guide.")
         async with self.locks[ctx.channel.id]:
+            if mode == "aiall":
+                if raw:
+                    return await show(ctx.channel, RESOLUTION_NOTICE, raw=True)
+                return await self.resolve_ticket(ctx)
             data = await self.transcript(ctx.channel)
             data["instructions"] = rest if raw else context
             answer = await self.generate(TASKS[mode], {str(ctx.channel.id): data})
