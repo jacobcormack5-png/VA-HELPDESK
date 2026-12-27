@@ -176,22 +176,77 @@ class GeminiAI(commands.Cog):
             "contents": [{"parts": [{"text": json.dumps(data, ensure_ascii=False)}]}],
             "generationConfig": {"maxOutputTokens": 8192, "temperature": 0.3},
         }
-        try:
-            async with self.bot.session.post(url, headers={"x-goog-api-key": key},
-                                             json=payload, timeout=60, allow_redirects=False) as response:
-                if response.status != 200:
-                    raise commands.BadArgument(f"Gemini returned HTTP {response.status}. Check model, key and quota.")
-                result = await response.json()
-            candidate = result["candidates"][0]
-            if candidate.get("finishReason") != "STOP":
-                raise ValueError
-            answer = "".join(p.get("text", "") for p in candidate["content"]["parts"]
-                             if not p.get("thought")).strip()
-            if answer:
-                return answer
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-            pass
-        raise commands.BadArgument("Gemini returned no complete answer. Please review the ticket.")
+        # Retry only the generation request. Discord delivery stays outside the loop.
+        for attempt in range(3):
+            delay = 2 ** attempt
+            try:
+                async with self.bot.session.post(
+                    url, headers={"x-goog-api-key": key}, json=payload,
+                    timeout=30, allow_redirects=False,
+                ) as response:
+                    if response.status == 200:
+                        result = await response.json(content_type=None)
+                        answer, failure = self.read_answer(result)
+                        if answer:
+                            return answer
+                        if failure == "MAX_TOKENS":
+                            payload["generationConfig"]["maxOutputTokens"] = 16384
+                        elif failure != "EMPTY":
+                            raise commands.BadArgument(
+                                f"Gemini stopped generation ({failure}). Please review the ticket."
+                            )
+                    elif response.status in (408, 429, 500, 502, 503, 504):
+                        failure = f"HTTP {response.status}"
+                        retry_after = response.headers.get("Retry-After", "")
+                        if retry_after.isdecimal():
+                            delay = max(delay, int(retry_after))
+                        if response.status == 429 and not retry_after.isdecimal():
+                            break
+                    else:
+                        raise commands.BadArgument(
+                            f"Gemini returned HTTP {response.status}. Check model access and API settings."
+                        )
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError):
+                failure = "connection interrupted or timed out"
+            except (aiohttp.ContentTypeError, ValueError):
+                failure = "invalid response"
+            if attempt < 2:
+                if delay > 10:
+                    break
+                await asyncio.sleep(delay)
+
+        if failure == "HTTP 429":
+            raise commands.BadArgument("Gemini rate limit reached. Check quota or try again later.")
+        if failure == "MAX_TOKENS":
+            raise commands.BadArgument("Gemini reached the output limit. Please request a shorter answer.")
+        raise commands.BadArgument(
+            f"Gemini temporarily unavailable ({failure}). Please try again in a minute."
+        )
+
+    @staticmethod
+    def read_answer(result):
+        """Accept only complete visible text. Never send a partial or blocked draft."""
+        if not isinstance(result, dict):
+            return None, "EMPTY"
+        feedback = result.get("promptFeedback")
+        if isinstance(feedback, dict) and feedback.get("blockReason"):
+            return None, "blocked prompt"
+        candidates = result.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            return None, "EMPTY"
+        candidate = candidates[0]
+        reason = candidate.get("finishReason")
+        if reason and reason != "STOP":
+            return None, reason if isinstance(reason, str) and re.fullmatch(r"[A-Z_]{1,40}", reason) else "blocked"
+        content = candidate.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list) or reason != "STOP":
+            return None, "EMPTY"
+        answer = "".join(
+            part["text"] for part in parts
+            if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str)
+        ).strip()
+        return (answer, None) if answer else (None, "EMPTY")
 
     async def transcript(self, channel, incoming=None):
         log = await self.bot.api.get_log(channel.id) or {}
