@@ -1726,7 +1726,7 @@ class Thread:
                 )
 
             # Cancel closing if a thread message is sent.
-            if self.close_task is not None:
+            if self.close_task is not None and not getattr(message, "schedules_close", False):
                 await self.cancel_closure()
                 tasks.append(
                     self.channel.send(
@@ -1805,10 +1805,12 @@ class Thread:
 
             return await destination.send(embed=embed)
 
-        if not note and from_mod:
+        # Resolution replies replace the timer once, after successful delivery to all recipients.
+        replacing_timer = from_mod and getattr(message, "schedules_close", False)
+        if not note and from_mod and not replacing_timer:
             self.bot.loop.create_task(self._restart_close_timer())  # Start or restart thread auto close
 
-        if self.close_task is not None:
+        if self.close_task is not None and not replacing_timer:
             # cancel closing if a thread message is sent.
             self.bot.loop.create_task(self.cancel_closure())
             self.bot.loop.create_task(

@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 import io
 import json
@@ -188,10 +189,10 @@ class GeminiAI(commands.Cog):
         # Thread.send deletes the source command after relaying a reply.
         return
 
-    async def deliver(self, thread, message, answer, *, anonymous=False):
+    async def deliver(self, thread, message, answer, *, anonymous=False, schedules_close=False):
         if not 0 < len(answer.strip()) <= 3900:
             raise commands.BadArgument("Reply is empty or too long. Use a raw draft to review it.")
-        source = SimpleNamespace(content=answer, attachments=[], stickers=[], embeds=[],
+        source = SimpleNamespace(content=answer, schedules_close=schedules_close, attachments=[], stickers=[], embeds=[],
                                  message_snapshots=[], author=thread.channel.guild.me, channel=thread.channel,
                                  id=message.id, created_at=message.created_at, delete=message.delete if message.guild else self.keep_dm)
         result = await thread.reply(source, content=answer, anonymous=anonymous)
@@ -232,25 +233,34 @@ class GeminiAI(commands.Cog):
 
         self.active.pop(channel.id, None)
         latest = self.latest.get(channel.id)
-        await self.deliver(ctx.thread, ctx.message, RESOLUTION_NOTICE, anonymous=True)
+        await self.deliver(ctx.thread, ctx.message, RESOLUTION_NOTICE, anonymous=True, schedules_close=True)
+        thread = ctx.thread
+        if self.latest.get(channel.id) != latest:
+            return await ctx.send("A new reply arrived during resolution. Please review it before closing.")
+
+        # Use the same persisted schedule and staff notice as -close in 6h.
+        try:
+            await thread.cancel_closure(all=True)
+            await thread.close(closer=ctx.author, after=6 * 60 * 60)
+            task = thread.close_task
+            saved = self.bot.config["closures"].get(str(thread.id))
+            if self.latest.get(channel.id) != latest:
+                await thread.cancel_closure()
+                return await ctx.send("A new reply arrived. Scheduled closure cancelled.")
+            if task is None or task.done() or not saved or saved.get("auto_close"):
+                return await ctx.send("No active resolution timer found. Check the ticket and use `-close in 6h`.")
+            deadline = datetime.fromisoformat(saved["time"])
+        except Exception as exc:
+            logger.warning("Resolution timer failed (%s)", type(exc).__name__)
+            return await ctx.send("Notice delivered, but scheduling failed. Check the ticket and use `-close in 6h`.")
+
+        close_cog = self.bot.get_command("close").cog
+        await close_cog.send_scheduled_close_message(ctx, SimpleNamespace(dt=deadline, arg=None))
         try:
             await channel.edit(category=category, sync_permissions=True, name="Resolved",
                                reason=f"Ticket resolved by {ctx.author}")
         except discord.HTTPException:
-            await ctx.send("Notice delivered. Move or rename failed. Check the channel and schedule closure manually.")
-            return
-        if self.latest.get(channel.id) != latest:
-            return await ctx.send("A new reply arrived during resolution. Please review it before closing.")
-        try:
-            await ctx.thread.cancel_closure(all=True)
-            await ctx.thread.close(closer=ctx.author, after=6 * 60 * 60)
-        except Exception as exc:
-            logger.warning("Resolution timer failed (%s)", type(exc).__name__)
-            return await ctx.send("Notice delivered and ticket moved. Check the close timer before retrying.")
-        if self.latest.get(channel.id) != latest:
-            await ctx.thread.cancel_closure()
-            return await ctx.send("A new reply arrived. Scheduled closure cancelled.")
-        await ctx.send("Resolved · Scheduled to close in 6 hours unless someone replies.")
+            await ctx.send("Move or rename failed. Check the channel before moving it manually.")
 
     @commands.command(aliases=["aiall", "aiclose", "aibye", "airude", "annoyautoreply",
                                "aisummarise", "aisummarize", "aisort1"])
