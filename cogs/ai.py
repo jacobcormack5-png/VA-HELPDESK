@@ -64,6 +64,16 @@ async def show(channel, text, raw=False):
     return await channel.send(text, allowed_mentions=quiet)
 
 
+def normalize_action(verb, body):
+    # Older rules stored the anonymous command as part of a literal reply.
+    if verb == "reply" and re.match(r"^\??fareply\s+", body, re.I):
+        verb = "fareply"
+        body = body.split(maxsplit=1)[-1]
+    if verb in ("reply", "fareply"):
+        body = re.sub(r"^##[ \t]+", "", body.lstrip(), count=1)
+    return verb, body
+
+
 def parse_rule(spec):
     fields = {}
     actions = []
@@ -83,15 +93,16 @@ def parse_rule(spec):
     parsed = []
     for action in actions:
         verb, _, body = action.strip().partition(" ")
-        if verb not in ("reply", "context", "notify", "aireply"):
+        if verb not in ("reply", "fareply", "context", "notify", "aireply"):
             body = action.strip()
             verb = "reply"
-        if not body and verb != "aireply":
+        verb, body = normalize_action(verb, body)
+        if not body.strip() and verb != "aireply":
             raise ValueError
         if verb == "notify" and not re.fullmatch(r"<@&[0-9]+>", body):
             raise ValueError
         parsed.append((verb, body))
-    if not parsed or sum(v in ("reply", "aireply") for v, _ in parsed) > 1:
+    if not parsed or sum(v in ("reply", "fareply", "aireply") for v, _ in parsed) > 1:
         raise ValueError
     return dict(name=name, keywords=[k.strip().casefold() for k in keywords if k.strip()],
                 required=fields.get("MUST MENTION TO CHECK", ""), actions=parsed,
@@ -168,13 +179,13 @@ class GeminiAI(commands.Cog):
         # Thread.send deletes the source command after relaying a reply.
         return
 
-    async def deliver(self, thread, message, answer):
+    async def deliver(self, thread, message, answer, *, anonymous=False):
         if not 0 < len(answer.strip()) <= 3900:
             raise commands.BadArgument("Reply is empty or too long. Use a raw draft to review it.")
         source = SimpleNamespace(content=answer, attachments=[], stickers=[], embeds=[],
                                  message_snapshots=[], author=thread.channel.guild.me, channel=thread.channel,
                                  id=message.id, created_at=message.created_at, delete=message.delete if message.guild else self.keep_dm)
-        result = await thread.reply(source, content=answer)
+        result = await thread.reply(source, content=answer, anonymous=anonymous)
         if not isinstance(result, tuple) or not result[0] or not all(result[0]):
             raise commands.BadArgument("Delivery failed. Check the ticket before retrying.")
 
@@ -346,7 +357,8 @@ class GeminiAI(commands.Cog):
                                 data["instructions"] = body
                                 body = await self.generate(TASKS["aireply"], data)
                             if current():
-                                await self.deliver(thread, message, body)
+                                verb, body = normalize_action(verb, body)
+                                await self.deliver(thread, message, body, anonymous=verb == "fareply")
                     break
             except Exception as exc:
                 self.active.pop(cid, None)
