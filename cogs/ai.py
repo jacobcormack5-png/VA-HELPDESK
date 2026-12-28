@@ -172,12 +172,16 @@ class GeminiAI(commands.Cog):
         key = os.getenv("GEMINI_API_KEY", "").strip()
         if not key:
             raise commands.BadArgument("Set GEMINI_API_KEY on the bot host.")
-        model = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/") or "gemini-3.8-flash"
+        model = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/") or "gemini-3.5-flash-lite"
         if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
             raise commands.BadArgument("Check GEMINI_MODEL. Use a model ID without a path.")
-        fallback = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip().removeprefix("models/")
+        default_fallback = "gemini-3.8-flash" if model == "gemini-3.5-flash-lite" else "gemini-3.5-flash-lite"
+        fallback = os.getenv("GEMINI_FALLBACK_MODEL", default_fallback).strip().removeprefix("models/")
         if fallback and not re.fullmatch(r"[A-Za-z0-9._-]+", fallback):
             raise commands.BadArgument("Check GEMINI_FALLBACK_MODEL. Use a Gemini model ID.")
+        # Existing VA deployments pinned Flash first. Prefer the working Lite route for this pair.
+        if model == "gemini-3.8-flash" and fallback == "gemini-3.5-flash-lite":
+            model, fallback = fallback, model
         return key, model, fallback
 
     async def generate(self, task, data, *, diagnostics=None):
@@ -202,23 +206,16 @@ class GeminiAI(commands.Cog):
             "generationConfig": {"maxOutputTokens": 8192, "temperature": 0.3},
         }
         # Retry only the generation request. Discord delivery stays outside the loop.
-        failure = None
         probing = diagnostics is not None
-        attempts = 3
-        if probing:
-            attempts = 2 if fallback and fallback != primary else 1
+        attempts = 1 if probing and (not fallback or primary == fallback) else 2
         model = primary
         for attempt in range(attempts):
-            timed_out = failure in ("connection interrupted or timed out", "HTTP 408")
-            retryable = failure in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "EMPTY", "invalid response")
-            if fallback and (timed_out or (attempt == attempts - 1 and retryable)):
-                model = fallback
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            delay = 2 ** attempt
+            delay = 0
             try:
                 async with self.bot.session.post(
                     url, headers={"x-goog-api-key": key}, json=payload,
-                    timeout=8 if probing else 25, allow_redirects=False,
+                    timeout=8 if probing else 15, allow_redirects=False,
                 ) as response:
                     if response.status == 200:
                         result = await response.json(content_type=None)
@@ -237,7 +234,7 @@ class GeminiAI(commands.Cog):
                         failure = f"HTTP {response.status}"
                         retry_after = response.headers.get("Retry-After", "")
                         if retry_after.isdecimal():
-                            delay = max(delay, int(retry_after))
+                            delay = int(retry_after)
                         if response.status == 429 and not retry_after.isdecimal():
                             break
                     else:
@@ -253,7 +250,12 @@ class GeminiAI(commands.Cog):
             if attempt < attempts - 1:
                 if delay > 10:
                     break
-                await asyncio.sleep(delay)
+                if fallback and fallback != primary and failure not in ("MAX_TOKENS", "HTTP 429"):
+                    model = fallback
+                else:
+                    delay = max(1, delay)
+                if delay:
+                    await asyncio.sleep(delay)
 
         if failure == "HTTP 429":
             raise commands.BadArgument("Gemini rate limit reached. Check quota or try again later.")
