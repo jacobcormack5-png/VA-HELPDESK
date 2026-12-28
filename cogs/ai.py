@@ -203,18 +203,22 @@ class GeminiAI(commands.Cog):
         }
         # Retry only the generation request. Discord delivery stays outside the loop.
         failure = None
-        for attempt in range(3):
-            model = primary
-            if attempt == 2 and fallback and failure in (
-                "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "EMPTY", "invalid response",
-            ):
+        probing = diagnostics is not None
+        attempts = 3
+        if probing:
+            attempts = 2 if fallback and fallback != primary else 1
+        model = primary
+        for attempt in range(attempts):
+            timed_out = failure in ("connection interrupted or timed out", "HTTP 408")
+            retryable = failure in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "EMPTY", "invalid response")
+            if fallback and (timed_out or (attempt == attempts - 1 and retryable)):
                 model = fallback
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             delay = 2 ** attempt
             try:
                 async with self.bot.session.post(
                     url, headers={"x-goog-api-key": key}, json=payload,
-                    timeout=30, allow_redirects=False,
+                    timeout=8 if probing else 25, allow_redirects=False,
                 ) as response:
                     if response.status == 200:
                         result = await response.json(content_type=None)
@@ -246,7 +250,7 @@ class GeminiAI(commands.Cog):
                 failure = "invalid response"
             if diagnostics is not None:
                 diagnostics.append(f"{model}: {failure}")
-            if attempt < 2:
+            if attempt < attempts - 1:
                 if delay > 10:
                     break
                 await asyncio.sleep(delay)
@@ -256,7 +260,7 @@ class GeminiAI(commands.Cog):
         if failure == "MAX_TOKENS":
             raise commands.BadArgument("Gemini reached the output limit. Please request a shorter answer.")
         raise commands.BadArgument(
-            f"Gemini temporarily unavailable ({failure}, {model}). Run the aistatus command for details."
+            f"Gemini unavailable ({failure}, {model}). Please try again later."
         )
 
     @staticmethod
@@ -327,13 +331,26 @@ class GeminiAI(commands.Cog):
     @staff
     async def aistatus(self, ctx):
         """Test Gemini from this host with a fixed prompt and no ticket information."""
+        progress = await ctx.channel.send("Testing Gemini access… Results should appear within 20 seconds.")
         attempts = []
         try:
-            async with ctx.typing():
-                await self.generate("Reply with just OK.", "Connection test", diagnostics=attempts)
+            await asyncio.wait_for(
+                self.generate("Reply with just OK.", "Connection test", diagnostics=attempts),
+                timeout=20,
+            )
         except commands.BadArgument as exc:
             attempts.append(str(exc))
-        await show(ctx.channel, "Gemini connection test\n" + "\n".join(attempts))
+        except asyncio.TimeoutError:
+            attempts.append("Test timed out after 20 seconds. Check the host's connection to Google.")
+        except Exception as exc:
+            # Never expose the API key, request payload or provider response in Discord.
+            logger.warning("Gemini connection test failed (%s)", type(exc).__name__)
+            attempts.append("Connection test failed. Check the bot host logs.")
+        result = "Gemini connection test\n" + "\n".join(attempts)
+        try:
+            await progress.edit(content=result, allowed_mentions=quiet)
+        except discord.HTTPException:
+            await show(ctx.channel, result)
 
     @commands.command(aliases=["gemini"])
     @commands.cooldown(3, 60, commands.BucketType.user)
