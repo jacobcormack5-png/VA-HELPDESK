@@ -38,7 +38,7 @@ GUIDE = {
 ?context [add|set] MESSAGE — Append or replace notes. ?aifeed MESSAGE also appends.
 ?context clear — Remove this ticket’s notes.
 ?context import / export — Admins can replace the shared guide with a .txt or .md attachment or download it.
-?aireply raw [CONTEXT] — Prepare a copyable draft.
+?aireply raw [CONTEXT] — Preview a staff-only draft in a code block.
 ?aiall raw — Preview the resolution notice without changing the ticket.""",
     "Automatic replies · Administrator": """?autoreply — List rules.
 ?autoreply KEYWORD [raw] — Inspect a rule or copy its edit command.
@@ -127,9 +127,21 @@ TASKS = {
 }
 
 
+async def send_text_file(channel, text):
+    return await channel.send(file=discord.File(io.BytesIO(text.encode()), filename="helpdesk.txt"))
+
+
 async def show(channel, text, raw=False):
-    if raw or len(text) > 1900:
-        return await channel.send(file=discord.File(io.BytesIO(text.encode()), filename="helpdesk.txt"))
+    if raw:
+        # Keep embedded Markdown fences from ending the Discord preview early.
+        text = re.sub(r"`{3,}", lambda m: "\u200b".join(m.group()), text)
+        while len(text) > 1900:
+            split = text.rfind("\n", 0, 1900) + 1 or 1900
+            await channel.send(f"```\n{text[:split]}\n```", allowed_mentions=quiet)
+            text = text[split:]
+        return await channel.send(f"```\n{text}\n```", allowed_mentions=quiet)
+    if len(text) > 1900:
+        return await send_text_file(channel, text)
     return await channel.send(text, allowed_mentions=quiet)
 
 
@@ -526,7 +538,7 @@ class GeminiAI(commands.Cog):
                 guide = await self.knowledge_base()
                 if not guide:
                     return await ctx.send("No shared knowledge base is configured.")
-                return await show(ctx.channel, guide, raw=True)
+                return await send_text_file(ctx.channel, guide)
             if action == "reset":
                 if value != "confirm":
                     return await ctx.send(f"Use `{ctx.clean_prefix}context reset confirm` to remove the shared guide.")
