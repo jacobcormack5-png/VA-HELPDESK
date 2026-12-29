@@ -79,21 +79,17 @@ RESOLUTION_NOTICE = """## <:virgin:1554454437739626496> Is that all?
 
 We hope we’ve answered all your questions and provided the assistance you needed.
 
-> If there’s anything we’ve missed or you’d like us to explain further, please reply here before the ticket closes.
->
-> We’ll be happy to take another look.
->
+> If there’s anything we’ve missed or you’d like us to explain further, please reply here before the ticket closes. We’ll be happy to take another look.
 > If we don’t hear back from you, this ticket will close automatically in 6 hours.
->
+
 > You’re welcome to open a new ticket at any time if you need further assistance.
->
-> To close this ticket now, reply with **clear to close**.
->
+
+<:virgin:1554454437739626496>To close this ticket now, reply with **clear to close**.
+
 > If you still need help, reply here and we’ll alert our team.
->
-> Thank you for contacting Virgin Australia.
->
-> We hope to welcome you on board soon!"""
+
+Thank you for contacting Virgin Australia.
+We hope to welcome you on board soon!"""
 
 
 REMINDER_TASK = (
