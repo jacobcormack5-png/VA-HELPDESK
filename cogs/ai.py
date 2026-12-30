@@ -50,7 +50,7 @@ Quote each field. Optional guidance uses Gemini to check the match. Separate act
 ?abuseword add PHRASE / ?abuseword remove PHRASE / ?abuseword list — Manage persistent matches (administrator). Matches alert staff and pause AI.""",
 }
 
-RESOLVED_CATEGORY_ID = 1586742474444120174
+RESOLVED_CATEGORY_ID = 1587799797950062652
 RESOLUTION_TEAM_ID = 1551189817319104568
 
 # Match a whole confirmation, never a fragment of a question or objection.
