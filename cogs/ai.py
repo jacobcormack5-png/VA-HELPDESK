@@ -28,7 +28,8 @@ GUIDE = {
 ?airude — Warn about abuse and close after delivery.
 ?annoyautoreply — Send a lightly sarcastic reply.
 ?fakeautoreply MESSAGE — Send your own words as Helpdesk AI.
-?aitest [stop] — Start or stop automatic assistance in this ticket. A staff reply or escalation stops it.""",
+?aitest — Answer only the first request once per ticket. Use ?aitest stop to cancel a pending reply.
+Staff can continue with ?aireply for one reply at a time.""",
     "Staff only": """?aistatus — Test Gemini access and show the model used on each attempt.
 ?ai QUESTION / ?gemini QUESTION — Ask Gemini directly.
 ?aisummarise — Summarise the full logged conversation.
@@ -118,7 +119,8 @@ TASKS = {
     "annoyautoreply": "Write a helpful, lightly sarcastic reply about the situation. Never insult anyone.",
     "aisummarise": "Summarise the full conversation for staff with decisions and outstanding issues.",
     "aisort": "For every channel ID give priority, issue and next staff action. Keep tickets separate.",
-    "aitest": "Answer the latest question. Return exactly HANDOFF for uncertainty, sensitive matters, "
+    "aitest": "Handle only the first request. Ask at most one question if needed. "
+              "Leave follow-ups to staff. Return exactly HANDOFF for uncertainty, sensitive matters, "
               "requests for staff, or anything requiring staff action.",
 }
 
@@ -497,6 +499,7 @@ class GeminiAI(commands.Cog):
             if raw or mode in ("aisummarise", "aisort"):
                 return await show(ctx.channel, answer, raw)
             self.active.pop(ctx.channel.id, None)
+            await self.claim_automatic_reply(ctx.channel.id)
             await self.deliver(ctx.thread, ctx.message, answer)
             if mode in ("aiclose", "airude"):
                 await ctx.thread.close(closer=ctx.author)
@@ -597,19 +600,31 @@ class GeminiAI(commands.Cog):
     @staff
     @ticket
     async def aitest(self, ctx, option: str = ""):
-        """Handle this ticket until staff intervene or a handoff is required."""
+        """Answer once. Staff can continue with aireply."""
         cid = ctx.channel.id
         if option.lower() == "stop":
             self.active.pop(cid, None)
+            self.latest.pop(cid, None)
+            await self.claim_automatic_reply(cid)
             return await ctx.send("Automatic assistance stopped.")
         if option:
             return await ctx.send("Use aitest or aitest stop.")
         if cid in self.active:
-            return await ctx.send("Automatic assistance is already running.")
+            return await ctx.send("An automatic reply is already pending.")
         self.active[cid] = ctx.message.id
         self.latest.pop(cid, None)
-        await ctx.send("Automatic assistance started.")
-        await self.handle(ctx.thread, ctx.message, initial=True)
+        try:
+            await self.handle(ctx.thread, ctx.message, initial=True)
+        finally:
+            if self.active.get(cid) == ctx.message.id:
+                self.active.pop(cid, None)
+
+    async def claim_automatic_reply(self, cid):
+        # Reserve before Gemini/delivery, including ambiguous delivery failures and handoffs.
+        previous = await self.settings.find_one_and_update(
+            {"_id": cid}, {"$set": {"auto_done": True}}, projection={"auto_done": 1}, upsert=True
+        )
+        return not (previous or {}).get("auto_done")
 
     @commands.Cog.listener()
     async def on_thread_close(self, thread, *args):
@@ -629,6 +644,7 @@ class GeminiAI(commands.Cog):
             if message.author.id != self.bot.user.id:
                 self.active.pop(cid, None)
                 self.latest.pop(cid, None)
+                await self.claim_automatic_reply(cid)
             return
         if message.author.bot or getattr(thread, "_pending_menu", False):
             return
@@ -656,11 +672,12 @@ class GeminiAI(commands.Cog):
     async def handle(self, thread, message, initial=False):
         channel = thread.channel
         cid = channel.id
-        session = self.active.get(cid)
+        # Only the staff command owns an in-flight request. Recipient events never inherit it.
+        session = message.id if initial else None
 
         def current():
             return (self.active.get(cid) == session and thread.channel == channel
-                    and self.latest.get(cid) == (None if initial else message.id))
+                    and (initial or self.latest.get(cid) == message.id))
 
         async with self.locks[cid]:
             if not current():
@@ -669,28 +686,48 @@ class GeminiAI(commands.Cog):
                 config = await self.settings.find_one({"_id": self.bot.user.id}) or {}
                 if not initial and any(matches(message.content, word) for word in config.get("words", [])):
                     self.active.pop(cid, None)
+                    await self.claim_automatic_reply(cid)
                     return await channel.send("Abuse filter matched. Staff review required.")
-                if session:
-                    data = await self.transcript(channel, None if initial else message)
-                    if not data["messages"] or data["messages"][-1][0] != "recipient":
+                if initial:
+                    if not current():
                         return
+                    if not await self.claim_automatic_reply(cid):
+                        return await channel.send(
+                            f"Automatic assistance has stopped. Use `{self.bot.prefix}aireply` for another reply."
+                        )
+                    data = await self.transcript(channel)
+                    if not current():
+                        return
+                    if not data["messages"] or data["messages"][-1][0] != "recipient":
+                        return await channel.send("No pending recipient question. Use aireply for a staff-directed reply.")
                     answer = await self.generate(TASKS["aitest"], data)
                     if not current():
                         return
                     if "HANDOFF" in answer.upper():
                         self.active.pop(cid, None)
                         return await channel.send("Automatic assistance stopped. Staff review required.")
-                    return await self.deliver(thread, message, answer)
+                    await self.deliver(thread, message, answer)
+                    return
+                if not config.get("rules") or not current():
+                    return
+                state = await self.settings.find_one({"_id": cid}, {"auto_done": 1})
+                if (state or {}).get("auto_done"):
+                    return
                 for rule in config.get("rules", []):
                     required = rule["required"] or rule["name"]
                     terms = re.split(r"[,|]", required) + rule["keywords"][1:]
                     if not any(matches(message.content, word.strip()) for word in terms if word.strip()):
                         continue
+                    if not current():
+                        return
                     if rule["guidance"]:
                         choice = await self.generate("Does this message fit the staff guidance? Answer YES or NO.",
                                                      {"message": message.content, "guidance": rule["guidance"]})
                         if choice.upper() != "YES":
                             continue
+                    if any(verb in ("reply", "fareply", "aireply") for verb, _ in rule["actions"]):
+                        if not current() or not await self.claim_automatic_reply(cid):
+                            return
                     for verb, body in rule["actions"]:
                         if not current():
                             return
@@ -702,7 +739,9 @@ class GeminiAI(commands.Cog):
                                 await channel.send(role.mention, allowed_mentions=discord.AllowedMentions(roles=[role]))
                         else:
                             if verb == "aireply":
-                                body = await self.draft_reply(channel, body, message)
+                                body = await self.draft_reply(
+                                    channel, "Handle only the first request. Ask at most one question if needed. " + body, message
+                                )
                             if current():
                                 verb, body = normalize_action(verb, body)
                                 await self.deliver(thread, message, body, anonymous=verb == "fareply")
